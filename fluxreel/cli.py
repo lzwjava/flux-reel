@@ -7,6 +7,15 @@ import sys
 import time
 
 
+DEFAULT_HOST = os.getenv("FLUXREEL_HOST", "182.221.142.251")
+DEFAULT_PORT = int(os.getenv("FLUXREEL_PORT", "42342"))
+DEFAULT_USER = os.getenv("FLUXREEL_USER", "root")
+# Remote install dir + interpreter (vast.ai image uses /venv/main; AMD box /opt/venv)
+DEFAULT_REMOTE_DIR = os.getenv("FLUXREEL_REMOTE_DIR", "/workspace/fluxreel")
+DEFAULT_REMOTE_PY = os.getenv("FLUXREEL_REMOTE_PY", "/venv/main/bin/python")
+DEFAULT_MODEL_ROOT = os.getenv("FLUXREEL_MODEL_ROOT", "/root")
+
+
 def ssh_cmd(ssh_base, remote_script):
     """Run a bash script on the remote server via SSH heredoc."""
     full_cmd = (
@@ -41,10 +50,22 @@ def main():
         description="FluxReel — AMD GPU short-video studio: manage remote server, tunnel, downloads, video generation",
     )
     parser.add_argument(
-        "--host", default="36.150.116.206", help="Remote server host"
+        "--host",
+        default=DEFAULT_HOST,
+        help=f"Remote server host (default: {DEFAULT_HOST}, env FLUXREEL_HOST)",
     )
-    parser.add_argument("-p", "--port", type=int, default=31005, help="SSH port")
-    parser.add_argument("--user", default="root", help="SSH user")
+    parser.add_argument(
+        "-p",
+        "--port",
+        type=int,
+        default=DEFAULT_PORT,
+        help=f"SSH port (default: {DEFAULT_PORT}, env FLUXREEL_PORT)",
+    )
+    parser.add_argument(
+        "--user",
+        default=DEFAULT_USER,
+        help=f"SSH user (default: {DEFAULT_USER}, env FLUXREEL_USER)",
+    )
 
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
 
@@ -80,7 +101,7 @@ def main():
     gv_generate.add_argument("--output", help="Output video path")
     gv_generate.add_argument("--model", help="LLM model override")
     gv_generate.add_argument("--image-model", help="Image generation model override")
-    gv_generate.add_argument("--provider", default="openrouter", choices=["openrouter", "local", "sdcpp", "auto"], help="Image provider (default: openrouter)")
+    gv_generate.add_argument("--provider", default="auto", choices=["openrouter", "local", "sdcpp", "auto"], help="Image provider (default: auto = local first, OpenRouter fallback)")
     gv_generate.add_argument("--local-variant", default="schnell", choices=["schnell", "dev", "2-dev"], help="Local FLUX variant (default: schnell)")
     gv_generate.add_argument("--server", help="Gen-video server URL override")
     gv_generate.add_argument("--poll", action="store_true", help="Wait for completion and download")
@@ -102,7 +123,7 @@ def main():
     gv_video.add_argument("--output", help="Output video path")
     gv_video.add_argument("--model", help="LLM model for script generation")
     gv_video.add_argument("--image-model", default="black-forest-labs/flux.2-pro", help="Image generation model")
-    gv_video.add_argument("--provider", default="openrouter", choices=["openrouter", "local", "sdcpp", "auto"], help="Image provider (default: openrouter)")
+    gv_video.add_argument("--provider", default="auto", choices=["openrouter", "local", "sdcpp", "auto"], help="Image provider (default: auto = local first, OpenRouter fallback)")
     gv_video.add_argument("--local-variant", default="schnell", choices=["schnell", "dev", "2-dev"], help="Local FLUX variant (default: schnell)")
     gv_video.add_argument("--upload", action="store_true", help="Upload to YouTube after creation")
     gv_video.add_argument("--private", action="store_true", help="Set YouTube video to private")
@@ -137,6 +158,16 @@ def main():
     server_parser.add_argument("--port", type=int, default=8000, help="Port to listen on (default: 8000)")
     server_parser.add_argument("--reload", action="store_true", help="Enable auto-reload")
 
+    # ── deploy / open (remote host helpers) ─────────────────
+    dp_dep = subparsers.add_parser("deploy", help="Sync source tree to the remote host and pip install it")
+    dp_dep.add_argument("--dir", default=DEFAULT_REMOTE_DIR, help=f"Remote install dir (default: {DEFAULT_REMOTE_DIR})")
+    dp_dep.add_argument("--python", default=DEFAULT_REMOTE_PY, help=f"Remote python (default: {DEFAULT_REMOTE_PY})")
+    dp_dep.add_argument("--no-install", action="store_true", help="Only rsync, skip pip install")
+
+    dp_open = subparsers.add_parser("open", help="Open an SSH port-forward (local → remote web UI)")
+    dp_open.add_argument("--local-port", type=int, default=8080, help="Local port (default: 8080)")
+    dp_open.add_argument("--remote-port", type=int, default=8000, help="Remote port (default: 8000)")
+
     # ── ssh / shell / info / check ──────────────────────────
     subparsers.add_parser("ssh", help="Open an interactive SSH session")
     sp = subparsers.add_parser("shell", help="Run a shell command on remote")
@@ -164,6 +195,10 @@ def main():
         return handle_generate(args, ssh_base)
     elif args.command == "server":
         return handle_gen_video_server(args)
+    elif args.command == "deploy":
+        return handle_deploy(args)
+    elif args.command == "open":
+        return handle_open(args)
     elif args.command == "ssh":
         print(f"🔌 Connecting...")
         subprocess.run(f"{ssh_base} -t", shell=True)
@@ -179,6 +214,84 @@ def main():
         check_download(ssh_base)
     else:
         parser.print_help()
+
+
+# ── Deploy / port-forward ──────────────────────────────────────
+
+RSYNC_EXCLUDES = [
+    "__pycache__",
+    "*.pyc",
+    "*.pyo",
+    ".DS_Store",
+    ".git",
+    ".venv",
+    "venv",
+    "env",
+    "*.egg-info",
+    ".env",
+    "*.png",
+    "*.jpg",
+    "*.mp4",
+    "models",
+    "outputs",
+    "submission",
+]
+
+
+def handle_deploy(args):
+    """Stream the source tree to the remote host and `pip install -e .` there.
+
+    A tar-over-SSH pipe is used instead of rsync: one connection, one stream —
+    much more reliable on high-latency links than rsync's per-file handshake,
+    and it needs nothing installed on either side.
+    """
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ssh_base = f"ssh -o StrictHostKeyChecking=no -p {args.port} {args.user}@{args.host}"
+    tar_excludes = " ".join(f"--exclude={e}" for e in RSYNC_EXCLUDES)
+
+    print(f"📤 Syncing {project_root} → {args.user}@{args.host}:{args.dir}")
+    send = (
+        f"tar czf - {tar_excludes} -C {project_root} . "
+        f"| {ssh_base} 'mkdir -p {args.dir} && tar xzf - -C {args.dir} && "
+        f"find {args.dir} -name __pycache__ -type d -prune -exec rm -rf {{}} +'"
+    )
+    rc = subprocess.run(send, shell=True).returncode
+    if rc != 0:
+        print("❌ sync failed")
+        sys.exit(rc)
+
+    if args.no_install:
+        print("✅ Sync complete (skipped install)")
+        return
+
+    print(f"📦 Installing with {args.python} -m pip install -e .")
+    pip_cmd = (
+        f"{ssh_base} 'cd {args.dir} && {args.python} -m pip install -q -e . "
+        f"&& {args.python} -c \"import fluxreel; print('fluxreel', fluxreel.__version__)\"'"
+    )
+    rc = subprocess.run(pip_cmd, shell=True).returncode
+    if rc != 0:
+        print("❌ remote pip install failed")
+        sys.exit(rc)
+    print("✅ Deploy complete")
+    print()
+    print("   Restart the service on the host, e.g.:  supervisorctl restart fluxreel")
+    print("   Then locally:  fluxreel open --local-port 8080 --remote-port 8000")
+
+
+def handle_open(args):
+    """Open an SSH port-forward so http://localhost:<local> serves the remote UI."""
+    cmd = (
+        f"ssh -o StrictHostKeyChecking=no -N -p {args.port} "
+        f"-L {args.local_port}:127.0.0.1:{args.remote_port} "
+        f"{args.user}@{args.host}"
+    )
+    print(f"🔌 Forwarding localhost:{args.local_port} → {args.host}:{args.remote_port}")
+    print(f"   Open http://localhost:{args.local_port}  (Ctrl-C to stop)")
+    try:
+        subprocess.run(cmd, shell=True)
+    except KeyboardInterrupt:
+        print("\n👋 tunnel closed")
 
 
 # ── Tunnel ─────────────────────────────────────────────────────
@@ -303,13 +416,13 @@ def handle_download(args, ssh_base):
     variant = args.variant
     if variant == "2-dev":
         hf_model = "black-forest-labs/FLUX.2-dev"
-        local_dir = args.local_dir or "/root/FLUX.2-dev"
+        local_dir = args.local_dir or f"{DEFAULT_MODEL_ROOT}/FLUX.2-dev"
     elif variant == "dev":
         hf_model = "black-forest-labs/FLUX.1-dev"
-        local_dir = args.local_dir or "/root/FLUX.1-dev"
+        local_dir = args.local_dir or f"{DEFAULT_MODEL_ROOT}/FLUX.1-dev"
     else:
         hf_model = "black-forest-labs/FLUX.1-schnell"
-        local_dir = args.local_dir or "/root/FLUX.1-schnell"
+        local_dir = args.local_dir or f"{DEFAULT_MODEL_ROOT}/FLUX.1-schnell"
 
     token = args.token or os.environ.get("HF_TOKEN", "")
     if not token:
@@ -317,8 +430,9 @@ def handle_download(args, ssh_base):
         print("   Pass --token or set HF_TOKEN environment variable.")
         sys.exit(1)
 
+    remote_bin = os.path.dirname(DEFAULT_REMOTE_PY)
     script = f"""set -e
-source /opt/venv/bin/activate
+export PATH="{remote_bin}:$PATH"
 
 echo "=== Logging into HuggingFace ==="
 mkdir -p ~/.cache/huggingface
@@ -334,7 +448,7 @@ tmux kill-session -t flux-download 2>/dev/null || true
 
 cat > /root/download_flux.sh << 'SCRIPT'
 #!/bin/bash
-source /opt/venv/bin/activate
+export PATH="{remote_bin}:$PATH"
 export HF_ENDPOINT=https://hf-mirror.com
 export HF_TOKEN={token}
 echo "=== Downloading {hf_model} to {local_dir} ==="
@@ -363,8 +477,14 @@ tmux capture-pane -t flux-download -p
 # ── Info ───────────────────────────────────────────────────────
 
 def show_info(ssh_base):
-    script = r"""source /opt/venv/bin/activate
+    script = rf"""export PATH="{os.path.dirname(DEFAULT_REMOTE_PY)}:$PATH"
 echo "=== GPU ==="
+if command -v nvidia-smi &>/dev/null; then
+    nvidia-smi --query-gpu=index,name,memory.used,memory.total,driver_version,compute_cap \
+      --format=csv 2>&1 | head -5
+else
+    echo "(no nvidia-smi)"
+fi
 rocm-smi 2>&1 | head -5
 echo ""
 echo "=== PyTorch ==="
@@ -414,11 +534,11 @@ ps aux | grep huggingface | grep -v grep || echo "no download process"
 def handle_generate(args, ssh_base):
     variant = args.model
     if variant == "2-dev":
-        model_dir = args.model_dir or "/root/FLUX.2-dev"
+        model_dir = args.model_dir or f"{DEFAULT_MODEL_ROOT}/FLUX.2-dev"
     elif variant == "dev":
-        model_dir = args.model_dir or "/root/FLUX.1-dev"
+        model_dir = args.model_dir or f"{DEFAULT_MODEL_ROOT}/FLUX.1-dev"
     else:
-        model_dir = args.model_dir or "/root/FLUX.1-schnell"
+        model_dir = args.model_dir or f"{DEFAULT_MODEL_ROOT}/FLUX.1-schnell"
 
     prompt = args.prompt
     if not prompt:
@@ -467,8 +587,9 @@ print(f"Max VRAM: {{torch.cuda.max_memory_allocated()/1e9:.2f}} GB")
     import base64
     encoded = base64.b64encode(py_script.encode()).decode()
 
+    remote_bin = os.path.dirname(DEFAULT_REMOTE_PY)
     script = f"""set -e
-source /opt/venv/bin/activate
+export PATH="{remote_bin}:$PATH"
 export USE_ROCM_AITER_ROPE_BACKEND=0
 echo "{encoded}" | base64 -d > /root/_infer.py
 python3 /root/_infer.py

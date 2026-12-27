@@ -1,20 +1,27 @@
-"""Fabric deployment file for fluxreel — AMD Hackathon Launcher.
+"""Fabric deployment file for fluxreel.
 
-Deploys the local source tree to /root/fluxreel on the remote server.
+Deploys the local source tree to /workspace/fluxreel on the remote GPU host
+(vast.ai GTX 1080 box by default) and installs it into that host's venv.
 
 Usage:
-    fab -H 36.150.116.206:31005 deploy    # Deploy to remote
-    fab -H root@36.150.116.206:31005 deploy
-    fab -H 36.150.116.206:31005 status    # Show deployed version
-    fab -H 36.150.116.206:31005 shell -- cmd="ls -la /root/fluxreel"
+    fab -H 182.221.142.251:42342 deploy    # deploy to the default host
+    fab deploy                            # same, using DEFAULT_HOST/PORT
+    fab -H 182.221.142.251:42342 status   # deployed version + service state
+    fab -H 182.221.142.251:42342 shell -- cmd="nvidia-smi"
+
+Prefer `fluxreel deploy` (no Fabric dependency, honours FLUXREEL_HOST /
+FLUXREEL_PORT / FLUXREEL_REMOTE_DIR / FLUXREEL_REMOTE_PY env vars).
 """
 
 from fabric import Connection, task
 
-DEFAULT_HOST = "36.150.116.206"
-DEFAULT_PORT = 31005
-DEFAULT_USER = "root"
-REMOTE_DIR = "/root/fluxreel"
+import os
+
+DEFAULT_HOST = os.getenv("FLUXREEL_HOST", "182.221.142.251")
+DEFAULT_PORT = int(os.getenv("FLUXREEL_PORT", "42342"))
+DEFAULT_USER = os.getenv("FLUXREEL_USER", "root")
+REMOTE_DIR = os.getenv("FLUXREEL_REMOTE_DIR", "/workspace/fluxreel")
+REMOTE_PY = os.getenv("FLUXREEL_REMOTE_PY", "/venv/main/bin/python")
 
 EXCLUDE = [
     "__pycache__",
@@ -32,6 +39,9 @@ EXCLUDE = [
     "cat_hd.png",
     "cat.png",
     "flux_output_*.png",
+    "*.jpg",
+    "models",
+    "outputs",
 ]
 
 
@@ -96,8 +106,7 @@ def deploy(c):
         return
 
     print("  Installing package...")
-    # Use /opt/venv (as used by all remote scripts) for pip install
-    conn.run(f"cd {REMOTE_DIR} && /opt/venv/bin/pip install -e .", hide=False, pty=True)
+    conn.run(f"cd {REMOTE_DIR} && {REMOTE_PY} -m pip install -q -e .", hide=False, pty=True)
     print("✅ Deploy complete")
 
 
@@ -114,13 +123,16 @@ def status(c):
     print("=== Deployed version ===")
     conn.run(
         f"cd {REMOTE_DIR} && "
-        "python3 -c \"from fluxreel import __version__; print(__version__)\" 2>/dev/null || "
+        f"{REMOTE_PY} -c \"from fluxreel import __version__; print(__version__)\" 2>/dev/null || "
         "grep 'version' pyproject.toml | head -1 || "
         "echo '(version not found)'"
     )
     print()
     print("=== Package info ===")
-    conn.run("/opt/venv/bin/pip show fluxreel 2>/dev/null | head -5 || echo '(not installed via pip)'")
+    conn.run(f"{REMOTE_PY} -m pip show fluxreel 2>/dev/null | head -5 || echo '(not installed via pip)'")
+    print()
+    print("=== Service ===")
+    conn.run("supervisorctl status fluxreel 2>/dev/null || echo '(no fluxreel supervisor service)'")
     print()
     print("=== Remote files ===")
     conn.run(f"ls -la {REMOTE_DIR}/")

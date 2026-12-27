@@ -21,7 +21,11 @@ import requests
 
 
 def _openrouter_chat(messages, model=None, max_tokens=4096, api_key=None):
-    """Call OpenRouter chat completions and return the response text.
+    """Call the configured chat backend and return the response text.
+
+    Backend is OpenRouter unless ``LLM_BASE_URL`` points at an
+    OpenAI-compatible server (llama.cpp / micro-vllm / micro-sglang / vLLM),
+    which keeps the whole pipeline local (no cloud key needed).
 
     Args:
         messages: Chat messages.
@@ -29,35 +33,20 @@ def _openrouter_chat(messages, model=None, max_tokens=4096, api_key=None):
         max_tokens: Max tokens in response.
         api_key: OpenRouter API key. Falls back to OPENROUTER_API_KEY env var.
     """
-    if not api_key:
-        api_key = os.getenv("OPENROUTER_API_KEY")
-    if not api_key:
-        raise Exception("OPENROUTER_API_KEY not provided. Set it in the frontend or in the OPENROUTER_API_KEY env var.")
+    from fluxreel.llm.openrouter_client import call_llm
 
-    if model is None:
-        model = os.getenv("MODEL")
-    if not model:
-        raise Exception("MODEL not specified and MODEL env var is not set. Pass --model or set MODEL=...")
-
-    url = "https://openrouter.ai/api/v1/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    data = {"model": model, "messages": messages, "max_tokens": max_tokens}
-
-    resp = requests.post(url, headers=headers, json=data, timeout=(10, 120))
-    if not resp.ok:
-        raise Exception(
-            f"OpenRouter API error: HTTP {resp.status_code}\n{resp.text[:1000]}"
+    try:
+        return call_llm(
+            messages, model=model, max_tokens=max_tokens, api_key=api_key
         )
-
-    body = resp.json()
-    msg = body.get("choices", [{}])[0].get("message", {})
-    content = msg.get("content") or msg.get("reasoning") or ""
-    if not content:
-        raise Exception(f"Empty response from model {model}")
-    return content.strip()
+    except Exception as e:
+        if "No LLM backend configured" in str(e):
+            raise Exception(
+                "No LLM backend configured. Set LLM_BASE_URL (e.g. "
+                "http://127.0.0.1:10100/v1 for a local llama.cpp server) or "
+                "OPENROUTER_API_KEY."
+            ) from e
+        raise
 
 
 def _openrouter_image(prompt, image_model=None, retry_count=0):

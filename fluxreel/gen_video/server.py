@@ -50,7 +50,7 @@ class GenerateVideoRequest(BaseModel):
     content: str
     model: str | None = None
     image_model: str = "black-forest-labs/flux.2-pro"
-    provider: str = "openrouter"  # "openrouter", "local", "sdcpp", "auto"
+    provider: str | None = None  # "openrouter", "local", "sdcpp", "auto" (None = server default)
     local_variant: str = "schnell"  # "schnell", "dev", "2-dev"
     openrouter_api_key: str | None = None
     language: str | None = None  # 'en', 'zh', or None/'auto'
@@ -220,31 +220,24 @@ def _run_generation(
 
 @app.get("/health")
 async def health():
-    """Health check endpoint."""
+    """Health check endpoint (also reports which local backends can run)."""
+    from fluxreel.gen_video.providers.factory import default_provider
+
     return {
         "status": "ok",
         "jobs": len(_jobs),
         "local_models": _check_local_models(),
+        "default_provider": default_provider(),
+        "llm_endpoint": os.getenv("LLM_BASE_URL") or "openrouter",
+        "llm_model": os.getenv("MODEL"),
     }
 
 
 def _check_local_models() -> list[str]:
-    """Check which local FLUX models are available."""
-    available = []
-    model_paths = {
-        "schnell": "/root/FLUX.1-schnell",
-        "dev": "/root/FLUX.1-dev",
-        "2-dev": "/root/FLUX.2-dev",
-    }
-    for variant, path in model_paths.items():
-        if os.path.isdir(path):
-            available.append(variant)
-    # stable-diffusion.cpp setup on this machine (FLUX.1-schnell Q4_0 GGUF)
-    sd_bin = os.path.join("/mnt/data/zz/flux", "sd_cpp", "build", "bin", "sd-cli")
-    sd_models = os.path.join("/mnt/data/zz/flux", "models")
-    if os.path.isfile(sd_bin) and os.path.isdir(sd_models):
-        available.append("sdcpp")
-    return available
+    """Check which local FLUX backends are available on this host."""
+    from fluxreel.gen_video.providers.factory import available_local_providers
+
+    return available_local_providers()
 
 
 @app.post("/api/generate-content")
@@ -285,6 +278,11 @@ async def submit_job(req: GenerateVideoRequest):
     if not req.content.strip():
         raise HTTPException(status_code=400, detail="content cannot be empty")
 
+    from fluxreel.gen_video.providers.factory import default_provider
+
+    # Fall back to the machine-appropriate backend (local FLUX when installed).
+    req_provider = req.provider or default_provider()
+
     job_id = str(uuid.uuid4())[:8]
     output_path = str(OUTPUT_DIR / f"gen_video_{job_id}.mp4")
 
@@ -295,7 +293,7 @@ async def submit_job(req: GenerateVideoRequest):
             "output_path": None,
             "youtube_url": None,
             "error": None,
-            "provider": req.provider,
+            "provider": req_provider,
             "local_variant": req.local_variant,
             "created_at": time.time(),
             "completed_at": None,
@@ -309,7 +307,7 @@ async def submit_job(req: GenerateVideoRequest):
             output_path,
             req.model,
             req.image_model,
-            req.provider,
+            req_provider,
             req.local_variant,
             req.openrouter_api_key,
             req.upload,
@@ -323,7 +321,7 @@ async def submit_job(req: GenerateVideoRequest):
     return {
         "job_id": job_id,
         "status": "pending",
-        "provider": req.provider,
+        "provider": req_provider,
         "language": req.language,
         "status_url": f"/api/jobs/{job_id}",
         "download_url": f"/api/jobs/{job_id}/download",
@@ -779,11 +777,11 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
       </div>
       <div class="provider-option" data-provider="local" onclick="selectProvider(this)">
         <div class="name">🖥️ Local GPU</div>
-        <div class="desc">AMD GPU · FLUX.1-schnell</div>
+        <div class="desc">diffusers · CUDA / ROCm FLUX</div>
       </div>
       <div class="provider-option" data-provider="sdcpp" onclick="selectProvider(this)">
         <div class="name">🖨️ Stable Diffusion</div>
-        <div class="desc">FLUX.1-schnell Q4_0 · sd-cpp</div>
+        <div class="desc">FLUX.1-schnell GGUF · sd-cpp</div>
       </div>
       <div class="provider-option" data-provider="auto" onclick="selectProvider(this)">
         <div class="name">⚡ Auto</div>
@@ -922,6 +920,12 @@ async function checkHealth() {
     badge.textContent = `✨ online · ${data.jobs || 0} jobs`;
     badge.style.background = 'rgba(63,185,80,0.15)';
     badge.style.color = '#3fb950';
+
+    // Preselect the backend this host is actually set up for (default: sdcpp).
+    if (data.default_provider) {
+      const el = document.querySelector(`.provider-option[data-provider="${data.default_provider}"]`);
+      if (el) selectProvider(el);
+    }
   } catch (e) {
     document.getElementById('status-badge').textContent = '⚠ offline';
   }
