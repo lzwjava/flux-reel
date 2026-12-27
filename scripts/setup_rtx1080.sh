@@ -67,9 +67,10 @@ fetch t5-v1_1-xxl-encoder-Q8_0.gguf \
 fetch clip_l.safetensors \
   https://huggingface.co/comfyanonymous/flux_text_encoders/resolve/main/clip_l.safetensors
 # NOTE: black-forest-labs/FLUX.1-schnell is gated (token + license click), so
-# the FLUX VAE comes from an ungated mirror of the same weights.
+# the FLUX VAE comes from an ungated mirror of the real weights (fp32, 320 MB).
+# Do NOT use an fp16 "flux_vae" conversion — that one decodes to blurry mush.
 fetch ae.safetensors \
-  https://huggingface.co/nerualdreming/flux_vae/resolve/main/vae/diffusion_pytorch_model.safetensors
+  https://huggingface.co/ffxvs/vae-flux/resolve/main/ae.safetensors
 ls -lh "$MODELS"
 
 log "4. ffmpeg (video assembly)"

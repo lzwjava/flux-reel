@@ -14,7 +14,9 @@ Config via env vars:
   SDCPP_HEIGHT         image height (default 480)
   SDCPP_STEPS          inference steps (default 4 — FLUX.1-schnell)
   SDCPP_MAX_VRAM       --max-vram budget in GB (default: detected free VRAM - 1)
-  SDCPP_BACKEND        --backend string (auto: cuda when built with CUDA)
+  SDCPP_BACKEND        --backend string (auto-detected for the build's syntax)
+  SDCPP_VAE_CPU        1 → decode the VAE on CPU (saves ~1 GB VRAM, ~5x slower)
+  SDCPP_THREADS        CPU threads for the text encoders (default: min(24, cores))
   SDCPP_OFFLOAD_CPU    1 → add --offload-to-cpu (shared / very small GPUs)
   SDCPP_PAUSE_SERVICES comma-separated supervisor programs to stop while
                        generating and restart afterwards (e.g. "llamacpp" on a
@@ -169,6 +171,10 @@ class SdCppProvider(ImageProvider):
             os.environ.get("SDCPP_MAX_VRAM", max_vram or default_vram)
         )
         self._backend = os.environ.get("SDCPP_BACKEND", None)
+        self._vae_cpu = os.environ.get("SDCPP_VAE_CPU", "") not in ("", "0", "false")
+        self._threads = int(
+            os.environ.get("SDCPP_THREADS", min(24, os.cpu_count() or 8))
+        )
         self._offload_cpu = os.environ.get("SDCPP_OFFLOAD_CPU", "") not in ("", "0", "false")
         self._extra_args = os.environ.get("SDCPP_EXTRA_ARGS", "").split()
         self._seed = seed
@@ -200,6 +206,17 @@ class SdCppProvider(ImageProvider):
 
     def _supports(self, flag: str) -> bool:
         return flag in self._help_text()
+
+    def _default_backend(self) -> str:
+        """Backend string in the syntax the installed sd.cpp understands.
+
+        Old builds: ``diffusion=cuda,clip=cpu,vae=cuda,t5xxl=cpu``
+        New builds (2025+): ``clip=cpu`` / ``te=cpu`` / ``vae=cuda0`` style.
+        """
+        help_text = self._help_text()
+        if "te=cpu" in help_text or "vae=cuda0" in help_text or "diffusion=vulkan0" in help_text:
+            return "clip=cpu"  # text encoders on CPU: the 8 GB card keeps the DiT
+        return "diffusion=cuda,clip=cpu,vae=cuda,t5xxl=cpu"
 
     # ── model file checks ────────────────────────────────────────────────
 
@@ -265,13 +282,12 @@ class SdCppProvider(ImageProvider):
             "--seed", str(self._seed),
             "--output", out_path,
             "--max-vram", str(self._max_vram),
-            "--threads", str(min(16, os.cpu_count() or 8)),
+            "--threads", str(self._threads),
         ]
 
         if self._supports("--vae-tiling"):
             cmd.append("--vae-tiling")
-        if self._supports("--vae-on-cpu"):
-            # Pascal has no fp16 tensor cores; keep the VAE off the hot path
+        if self._vae_cpu and self._supports("--vae-on-cpu"):
             cmd.append("--vae-on-cpu")
         if self._offload_cpu:
             for flag in ("--offload-to-cpu", "--clip-on-cpu"):
@@ -282,7 +298,7 @@ class SdCppProvider(ImageProvider):
         # --backend. Omit it when SDCPP_BACKEND is set to empty; otherwise
         # default to the CUDA backend string for classic builds.
         if self._backend is None:
-            self._backend = "diffusion=cuda,clip=cpu,vae=cuda,t5xxl=cpu"
+            self._backend = self._default_backend()
         if self._backend:
             cmd += ["--backend", self._backend]
 
