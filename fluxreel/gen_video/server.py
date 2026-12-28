@@ -17,6 +17,7 @@ API:
 import argparse
 import json
 import os
+import queue
 import threading
 import time
 import uuid
@@ -64,6 +65,24 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 # In-memory job store: {job_id: {status, output_path, youtube_url, error, ...}}
 _jobs: dict[str, dict] = {}
 _jobs_lock = threading.Lock()
+
+# Jobs are processed one at a time: each render needs most of the GPU (and may
+# stop the co-resident LLM server), so concurrency only produces OOM/503s.
+_job_queue: "queue.Queue[tuple]" = queue.Queue()
+
+
+def _job_worker():
+    while True:
+        args = _job_queue.get()
+        try:
+            _run_generation(*args)
+        except Exception as e:  # never let the worker die
+            print(f"job worker error: {e}")
+        finally:
+            _job_queue.task_done()
+
+
+threading.Thread(target=_job_worker, name="fluxreel-job-worker", daemon=True).start()
 
 
 # ── Helper: generate markdown content from a topic ────────────────────────
@@ -299,24 +318,19 @@ async def submit_job(req: GenerateVideoRequest):
             "completed_at": None,
         }
 
-    thread = threading.Thread(
-        target=_run_generation,
-        args=(
-            job_id,
-            req.content,
-            output_path,
-            req.model,
-            req.image_model,
-            req_provider,
-            req.local_variant,
-            req.openrouter_api_key,
-            req.upload,
-            req.privacy,
-            req.language,
-        ),
-        daemon=True,
-    )
-    thread.start()
+    _job_queue.put((
+        job_id,
+        req.content,
+        output_path,
+        req.model,
+        req.image_model,
+        req_provider,
+        req.local_variant,
+        req.openrouter_api_key,
+        req.upload,
+        req.privacy,
+        req.language,
+    ))
 
     return {
         "job_id": job_id,
@@ -710,30 +724,6 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
     <span class="badge" id="status-badge">checking...</span>
   </header>
 
-  <!-- API Key -->
-  <div class="card" id="api-key-card">
-    <div class="flex items-center justify-between" style="cursor:pointer;" onclick="toggleApiKey()">
-      <div class="card-title" style="margin-bottom:0;">🔑 API Key</div>
-      <span id="api-key-toggle" class="text-muted">▾</span>
-    </div>
-    <div id="api-key-body" class="mt-2">
-      <div class="row">
-        <div class="col flex-1">
-          <label for="api-key-input">OpenRouter API Key</label>
-          <div class="flex gap-2">
-            <input type="password" id="api-key-input" placeholder="sk-or-v1-..." class="flex-1" autocomplete="off">
-            <button class="btn btn-sm btn-secondary" onclick="checkApiKey()">Check</button>
-          </div>
-        </div>
-      </div>
-      <div id="api-key-status" class="mt-2 text-sm hidden"></div>
-      <div class="text-muted text-sm mt-2">
-        Get one at <a href="https://openrouter.ai/keys" target="_blank" style="color:var(--accent)">openrouter.ai/keys</a>.
-        Saved in browser localStorage.
-      </div>
-    </div>
-  </div>
-
   <!-- Step 1: Topic -->
   <div class="card">
     <div class="card-title">Step 1: Enter a Topic</div>
@@ -856,59 +846,14 @@ let selectedProvider = 'openrouter';
 let currentVideoUrl = null;
 
 // ── API Key ──────────────────────────────────────────────────────────────
-function toggleApiKey() {
-  const body = document.getElementById('api-key-body');
-  const toggle = document.getElementById('api-key-toggle');
-  const isHidden = body.style.display === 'none';
-  body.style.display = isHidden ? 'block' : 'none';
-  toggle.textContent = isHidden ? '▾' : '▸';
-}
-
+// The key lives in the server's .env (OPENROUTER_API_KEY); the browser never
+// sees it. Local image generation (sdcpp / diffusers) needs no key at all.
 function getApiKey() {
-  const key = document.getElementById('api-key-input').value.trim();
-  return key || null;
-}
-
-async function checkApiKey() {
-  const key = getApiKey();
-  if (!key) { showApiKeyStatus('enter a key first', 'warn'); return; }
-  showApiKeyStatus('checking...', 'info');
-  try {
-    const resp = await fetch('/api/check-key', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ topic: '', openrouter_api_key: key }),
-    });
-    const data = await resp.json();
-    if (data.valid) {
-      showApiKeyStatus('✅ Valid · ' + (data.usage || '') + ' used', 'success');
-      localStorage.setItem('fluxreel_api_key', key);
-    } else {
-      showApiKeyStatus('❌ ' + (data.error || 'Invalid'), 'error');
-    }
-  } catch(e) {
-    showApiKeyStatus('❌ ' + e.message, 'error');
-  }
-}
-
-function showApiKeyStatus(msg, type) {
-  const el = document.getElementById('api-key-status');
-  el.classList.remove('hidden', 'info', 'success', 'warn', 'error');
-  el.classList.add(type);
-  el.textContent = msg;
-  el.classList.remove('hidden');
-}
-
-function loadSavedApiKey() {
-  const saved = localStorage.getItem('fluxreel_api_key');
-  if (saved) {
-    document.getElementById('api-key-input').value = saved;
-  }
+  return null;
 }
 
 // ── Init ─────────────────────────────────────────────────────────────────
 window.addEventListener('DOMContentLoaded', async () => {
-  loadSavedApiKey();
   await checkHealth();
 });
 

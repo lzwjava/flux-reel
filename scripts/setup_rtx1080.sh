@@ -73,8 +73,15 @@ fetch ae.safetensors \
   https://huggingface.co/ffxvs/vae-flux/resolve/main/ae.safetensors
 ls -lh "$MODELS"
 
-log "4. ffmpeg (video assembly)"
-command -v ffmpeg >/dev/null && ffmpeg -version | head -1 || echo "WARNING: install ffmpeg"
+log "4. ffmpeg + fonts (video assembly)"
+command -v ffmpeg >/dev/null && ffmpeg -version | head -1 || apt-get install -y -qq ffmpeg
+# PIL renders slide titles/subtitles with these; without a CJK font every
+# Chinese glyph becomes a tofu box (□) in the video.
+if ! fc-list :lang=zh-cn 2>/dev/null | head -1 | grep -q .; then
+  apt-get install -y -qq fonts-noto-cjk || echo "WARNING: could not install fonts-noto-cjk"
+fi
+apt-get install -y -qq fonts-dejavu-core >/dev/null 2>&1 || true
+fc-match ':lang=zh-cn' -f 'CJK font: %{file}\n' || true
 
 log "5. fluxreel package"
 if [ -f "$FLUXREEL_DIR/pyproject.toml" ]; then

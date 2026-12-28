@@ -462,27 +462,32 @@ def _create_slide_frame(
     def _load_font(size, candidates, cjk=False):
         """Try each (path, face-index) pair; return PIL font or default.
 
-        When cjk=True and every explicit path fails, ask fontconfig for any
-        installed CJK-capable font (fc-match) as a last resort so Chinese
-        text never falls back to the non-CJK default bitmap font (tofu).
+        Fallback order: explicit candidates → $FLUXREEL_FONT(_CJK) if set →
+        fontconfig (fc-match, ":lang=zh-cn" for CJK) → PIL's default font.
+        Without the fontconfig step a minimal cloud image renders every
+        character as a tofu box (no CJK font installed).
         """
+        env_font = os.getenv("FLUXREEL_FONT_CJK" if cjk else "FLUXREEL_FONT")
+        if env_font:
+            candidates = [(env_font, 0)] + list(candidates)
         for fp, index in candidates:
             if os.path.exists(fp):
                 try:
                     return ImageFont.truetype(fp, size, index=index)
                 except Exception:
                     continue
-        if cjk:
+        queries = [":lang=zh-cn", ":wanted-family=sans-serif"] if cjk else [":wanted-family=sans-serif"]
+        for q in queries:
             try:
                 import subprocess
                 out = subprocess.run(
-                    ["fc-match", "-f", "%{file}:%{index}", ":lang=zh-cn"],
+                    ["fc-match", "-f", "%{file}:%{index}", q],
                     capture_output=True, text=True, timeout=5,
                 ).stdout.strip()
                 if out and ":" in out:
                     fp, _, idx = out.rpartition(":")
                     if os.path.exists(fp):
-                        return ImageFont.truetype(fp, size, index=int(idx))
+                        return ImageFont.truetype(fp, size, index=int(idx or 0))
             except Exception:
                 pass
         return ImageFont.load_default()
@@ -493,12 +498,15 @@ def _create_slide_frame(
         title_candidates = [
             ("/usr/share/fonts/opentype/noto/NotoSansCJK-Black.ttc", 2),  # SC
             ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 2),  # SC
+            ("/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc", 2),
             ("/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc", 0),
             ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
+            ("/usr/share/fonts/truetype/arphic/uming.ttc", 0),
             ("/System/Library/Fonts/Helvetica.ttc", 0),
         ]
         subtitle_candidates = [
             ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),  # SC
+            ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 2),
             ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
             ("/Library/Fonts/Arial.ttf", 0),
         ]

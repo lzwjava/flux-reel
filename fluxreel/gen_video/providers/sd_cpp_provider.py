@@ -77,6 +77,11 @@ MODEL_FILES = {k: v[0] for k, v in MODEL_FILE_CANDIDATES.items()}
 
 _help_cache: dict[str, str] = {}
 
+# One sd-cli process at a time, process-wide: scenes from *different* jobs
+# would otherwise fight over the same VRAM and over the pause/resume of the
+# co-resident LLM server.
+_GPU_LOCK = threading.Lock()
+
 
 def _detect_free_vram_gb() -> int | None:
     """Best-effort free VRAM in GB (nvidia-smi). None when unavailable."""
@@ -323,7 +328,7 @@ class SdCppProvider(ImageProvider):
         )
         t0 = time.time()
         paused: list[str] = []
-        with self._lock:  # serialize: each run needs most of the GPU
+        with _GPU_LOCK:  # serialize: each run needs most of the GPU
             paused = _pause_services()
             try:
                 result = subprocess.run(cmd, capture_output=True, text=True)
